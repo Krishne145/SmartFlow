@@ -5,6 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import streamlit as st
 
+from src.export import build_full_report_csv, build_road_flows_csv
 from src.models import Junction, Road, TrafficNetwork, ValidationError
 from src.solver import SolutionType, SolveResult, solve_traffic_network
 
@@ -145,6 +146,8 @@ def _init_session_state() -> None:
         st.session_state.roads = [dict(r) for r in default["roads"]]
     if "solve_result" not in st.session_state:
         st.session_state.solve_result = None
+    if "solved_network" not in st.session_state:
+        st.session_state.solved_network = None
     if "solve_error" not in st.session_state:
         st.session_state.solve_error = None
 
@@ -625,6 +628,47 @@ def _inject_theme_css(mode: str) -> None:
             -webkit-text-fill-color: {t['disabled_text']} !important;
         }}
 
+        /* CSV Download Buttons: white background, black text, subtle rounded corners */
+        [data-testid="stDownloadButton"] button:not(:disabled),
+        [data-testid="stDownloadButton"] button[data-testid^="stBaseButton-"]:not(:disabled) {{
+            background-color: #FFFFFF !important;
+            color: #000000 !important;
+            border: 1px solid {t['border_strong']} !important;
+            border-radius: 8px !important;
+            font-weight: 600 !important;
+            min-height: 2.8rem !important;
+            transition: background-color 120ms ease, border-color 120ms ease;
+        }}
+
+        [data-testid="stDownloadButton"] button:not(:disabled) *,
+        [data-testid="stDownloadButton"] button[data-testid^="stBaseButton-"]:not(:disabled) * {{
+            color: #000000 !important;
+            fill: #000000 !important;
+            -webkit-text-fill-color: #000000 !important;
+        }}
+
+        [data-testid="stDownloadButton"] button:hover:not(:disabled),
+        [data-testid="stDownloadButton"] button[data-testid^="stBaseButton-"]:hover:not(:disabled) {{
+            background-color: #E5E5E5 !important;
+            border-color: #A3A3A3 !important;
+        }}
+
+        [data-testid="stDownloadButton"] button:disabled,
+        [data-testid="stDownloadButton"] button[data-testid^="stBaseButton-"]:disabled {{
+            background-color: {t['disabled_bg']} !important;
+            border-color: {t['disabled_border']} !important;
+            color: {t['disabled_text']} !important;
+            border-radius: 8px !important;
+            min-height: 2.8rem !important;
+        }}
+
+        [data-testid="stDownloadButton"] button:disabled *,
+        [data-testid="stDownloadButton"] button[data-testid^="stBaseButton-"]:disabled * {{
+            color: {t['disabled_text']} !important;
+            fill: {t['disabled_text']} !important;
+            -webkit-text-fill-color: {t['disabled_text']} !important;
+        }}
+
         /* Dataframes & Tables */
         [data-testid="stDataFrame"],
         [data-testid="stTable"] {{
@@ -716,7 +760,29 @@ def _load_preset(preset_name: str) -> None:
     st.session_state.junctions = [dict(j) for j in preset["junctions"]]
     st.session_state.roads = [dict(r) for r in preset["roads"]]
     st.session_state.solve_result = None
+    st.session_state.solved_network = None
     st.session_state.solve_error = None
+
+
+def _network_matches_session(network: TrafficNetwork | None) -> bool:
+    """Return True if the solved network matches the current session junctions and roads."""
+    if network is None:
+        return False
+    current_junctions = [
+        (j["name"], float(j["incoming"]), float(j["outgoing"]))
+        for j in st.session_state.junctions
+    ]
+    solved_junctions = [
+        (j.name, j.incoming, j.outgoing) for j in network.junctions
+    ]
+    current_roads = [
+        (r["name"], r["from_junction"], r["to_junction"])
+        for r in st.session_state.roads
+    ]
+    solved_roads = [
+        (r.name, r.from_junction, r.to_junction) for r in network.roads
+    ]
+    return current_junctions == solved_junctions and current_roads == solved_roads
 
 
 def _format_value(val: float) -> str:
@@ -863,8 +929,10 @@ def _render_solution_status(result: SolveResult) -> None:
             st.dataframe(param_df, use_container_width=True, hide_index=True)
 
 
-def _render_results(result: SolveResult, roads_data: list[dict]) -> None:
-    """Render solution status, road flows, verification, equations, and AX = B matrices."""
+def _render_results(
+    result: SolveResult, network: TrafficNetwork, roads_data: list[dict]
+) -> None:
+    """Render solution status, road flows, verification, CSV exports, equations, and AX = B matrices."""
     st.markdown('<div id="results"></div>', unsafe_allow_html=True)
     st.divider()
     st.markdown(
@@ -902,6 +970,10 @@ def _render_results(result: SolveResult, roads_data: list[dict]) -> None:
                 use_container_width=True,
                 hide_index=True,
             )
+            if result.solution_type == SolutionType.MULTIPLE_SOLUTIONS:
+                st.caption(
+                    "Note: Displayed flows are one representative nonnegative solution (not the only solution)."
+                )
 
     with ver_col:
         st.markdown('<div id="verification"></div>', unsafe_allow_html=True)
@@ -931,6 +1003,45 @@ def _render_results(result: SolveResult, roads_data: list[dict]) -> None:
                     f"All original junction equations verified "
                     f"(max residual: {result.max_residual:.2e})."
                 )
+
+    # --- CSV Export Buttons (below Flows & Verification, before Equations & Matrix AX = B) ---
+    road_flows_available = result.flows is not None
+    road_flows_csv = (
+        build_road_flows_csv(network, result).encode("utf-8")
+        if road_flows_available
+        else b""
+    )
+    full_report_csv = build_full_report_csv(network, result).encode("utf-8")
+
+    dl_col1, dl_col2 = st.columns(2, gap="large")
+    with dl_col1:
+        st.download_button(
+            label="Download Road Flows (CSV)",
+            data=road_flows_csv,
+            file_name="smartflow_road_flows.csv",
+            mime="text/csv",
+            icon=":material/download:",
+            disabled=not road_flows_available,
+            use_container_width=True,
+            key="download_road_flows_csv",
+        )
+        if not road_flows_available:
+            disabled_msg = (
+                "Road Flows CSV is disabled because no solution exists for this network."
+                if result.solution_type == SolutionType.NO_SOLUTION
+                else "Road Flows CSV is disabled because no physically valid nonnegative flow assignment exists."
+            )
+            st.caption(disabled_msg)
+    with dl_col2:
+        st.download_button(
+            label="Download Full Report (CSV)",
+            data=full_report_csv,
+            file_name="smartflow_full_report.csv",
+            mime="text/csv",
+            icon=":material/download:",
+            use_container_width=True,
+            key="download_full_report_csv",
+        )
 
     st.markdown('<div id="equations"></div>', unsafe_allow_html=True)
     eq_col, mat_col = st.columns(2, gap="large")
@@ -1070,6 +1181,7 @@ def main() -> None:
                     }
                 )
                 st.session_state.solve_result = None
+                st.session_state.solved_network = None
                 st.session_state.solve_error = None
             except ValidationError as exc:
                 st.error(str(exc))
@@ -1111,6 +1223,8 @@ def main() -> None:
                         and r["to_junction"] != remove_j_name
                     ]
                     st.session_state.solve_result = None
+                    st.session_state.solved_network = None
+                    st.session_state.solve_error = None
                     st.rerun()
         else:
             st.info(
@@ -1172,6 +1286,7 @@ def main() -> None:
                     }
                 )
                 st.session_state.solve_result = None
+                st.session_state.solved_network = None
                 st.session_state.solve_error = None
             except ValidationError as exc:
                 st.error(str(exc))
@@ -1205,6 +1320,8 @@ def main() -> None:
                         r for r in st.session_state.roads if r["name"] != remove_r_name
                     ]
                     st.session_state.solve_result = None
+                    st.session_state.solved_network = None
+                    st.session_state.solve_error = None
                     st.rerun()
         else:
             st.info(
@@ -1227,16 +1344,31 @@ def main() -> None:
             ]
             network = TrafficNetwork.create(junctions=junctions, roads=roads)
             st.session_state.solve_result = solve_traffic_network(network)
+            st.session_state.solved_network = network
             st.session_state.solve_error = None
         except ValidationError as exc:
             st.session_state.solve_result = None
+            st.session_state.solved_network = None
             st.session_state.solve_error = str(exc)
 
     if st.session_state.solve_error:
         st.error(f"Input Error: {st.session_state.solve_error}")
 
-    if st.session_state.solve_result is not None:
-        _render_results(st.session_state.solve_result, st.session_state.roads)
+    if st.session_state.solve_result is not None and not _network_matches_session(
+        st.session_state.solved_network
+    ):
+        st.session_state.solve_result = None
+        st.session_state.solved_network = None
+
+    if (
+        st.session_state.solve_result is not None
+        and st.session_state.solved_network is not None
+    ):
+        _render_results(
+            st.session_state.solve_result,
+            st.session_state.solved_network,
+            st.session_state.roads,
+        )
 
 
 if __name__ == "__main__":

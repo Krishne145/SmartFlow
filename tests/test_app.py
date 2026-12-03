@@ -107,3 +107,47 @@ def test_app_toggles_light_and_dark_mode():
     at = _click_button(at, "Switch to Dark Mode")
     assert not at.exception
     assert at.session_state["theme"] == "dark"
+
+
+def test_app_shows_csv_download_buttons_and_disables_road_flows_on_no_solution():
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    assert len(at.get("download_button")) == 0
+
+    # Unique solution: both download buttons enabled
+    at = _click_button(at, "Calculate Traffic Flow")
+    dls = at.get("download_button")
+    assert len(dls) == 2
+    assert [d.proto.label for d in dls] == [
+        "Download Road Flows (CSV)",
+        "Download Full Report (CSV)",
+    ]
+    assert dls[0].proto.disabled is False
+    assert dls[1].proto.disabled is False
+
+    # No solution: Road Flows CSV disabled, Full Report CSV enabled
+    at.sidebar.selectbox[0].set_value("No Solution (Inconsistent Flows)").run()
+    at = _click_button(at, "Load Selected Network")
+    at = _click_button(at, "Calculate Traffic Flow")
+    dls = at.get("download_button")
+    assert len(dls) == 2
+    assert dls[0].proto.disabled is True
+    assert dls[1].proto.disabled is False
+
+
+def test_app_invalidates_stale_exports_when_network_changes():
+    at = AppTest.from_file(APP_PATH, default_timeout=15).run()
+    at = _click_button(at, "Calculate Traffic Flow")
+    assert len(at.get("download_button")) == 2
+    assert at.session_state["solve_result"] is not None
+
+    # Adding a new junction must clear solve_result and hide download buttons
+    at.text_input[0].set_value("Z")
+    at.number_input[0].set_value(10.0)
+    at.number_input[1].set_value(10.0)
+    at = _click_button(at, "Add Junction")
+
+    assert not at.exception
+    assert at.session_state["solve_result"] is None
+    assert at.session_state["solved_network"] is None
+    assert len(at.get("download_button")) == 0
+
